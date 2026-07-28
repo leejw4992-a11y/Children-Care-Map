@@ -1,0 +1,18 @@
+# API 인증키 — 절대 커밋 금지. 한 번 올라가면 지워도 기록에 남는다.
+.env
+
+# 원본 데이터 — 용량이 크고, 공공데이터포털에서 누구나 다시 받을 수 있다.
+data/raw/
+
+# 파이썬 캐시
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# 운영체제 잡동사니
+.DS_Store
+Thumbs.db
+
+# 엑셀 임시 파일
+~$*.xlsx
+*.xlsx

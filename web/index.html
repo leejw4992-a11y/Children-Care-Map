@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>대구시 영유아 돌봄지도 — 동네마다 다른 온도와 정책 우선지역</title>
+
+<!-- Leaflet: 오픈소스 지도 라이브러리. CDN에서 그대로 불러온다. -->
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+
+<style>
+  /* ── 전체 틀 ─────────────────────────────────────────────── */
+  :root {
+    --ink: #1f2430;          /* 본문 글자색 */
+    --ink-soft: #6b7280;     /* 보조 글자색 */
+    --surface: #fcfcfb;      /* 바탕색 */
+    --line: #e5e4e0;         /* 경계선 */
+    /* 사분면 4색 — 색맹 안전성 검증을 통과한 조합 (임의 변경 금지) */
+    --c-urgent: #c9366b;     /* 최우선  : 수요↑ 공급↓ */
+    --c-risk:   #e3a117;     /* 잠재위험: 수요↓ 공급↓ */
+    --c-done:   #3d6fd6;     /* 대응완료: 수요↑ 공급↑ */
+    --c-slack:  #2f9e63;     /* 여유    : 수요↓ 공급↑ */
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    background: var(--surface); color: var(--ink);
+    display: flex; flex-direction: column; height: 100vh;
+  }
+
+  /* ── 상단 헤더 ───────────────────────────────────────────── */
+  header { padding: 14px 20px 10px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 19px; font-weight: 700; letter-spacing: -0.3px; }
+  header p  { font-size: 12.5px; color: var(--ink-soft); margin-top: 3px; }
+
+  /* ── 요약 숫자 타일 ──────────────────────────────────────── */
+  #tiles { display: flex; gap: 10px; padding: 10px 20px; flex-wrap: wrap; }
+  .tile {
+    border: 1px solid var(--line); border-radius: 10px;
+    padding: 8px 14px; min-width: 130px; background: #fff;
+  }
+  .tile .num  { font-size: 20px; font-weight: 700; }
+  .tile .cap  { font-size: 11.5px; color: var(--ink-soft); margin-top: 1px; }
+  .tile.urgent .num { color: var(--c-urgent); }
+
+  /* ── 레이어 전환 버튼 ────────────────────────────────────── */
+  #controls { display: flex; gap: 6px; padding: 0 20px 10px; flex-wrap: wrap; }
+  #controls button {
+    border: 1px solid var(--line); background: #fff; color: var(--ink);
+    border-radius: 8px; padding: 6px 13px; font-size: 13px; cursor: pointer;
+  }
+  #controls button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+
+  /* ── 지도 ────────────────────────────────────────────────── */
+  #map { flex: 1; min-height: 380px; }
+
+  /* ── 범례 (지도 위 오른쪽 아래) ──────────────────────────── */
+  .legend {
+    background: rgba(255,255,255,.94); border: 1px solid var(--line);
+    border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.9;
+    box-shadow: 0 1px 4px rgba(0,0,0,.08);
+  }
+  .legend .t { font-weight: 700; margin-bottom: 2px; font-size: 12.5px; }
+  .legend i {
+    display: inline-block; width: 14px; height: 14px; border-radius: 3px;
+    margin-right: 7px; vertical-align: -2px; border: 1px solid rgba(0,0,0,.12);
+  }
+
+  /* ── 동 클릭 팝업 ────────────────────────────────────────── */
+  .leaflet-popup-content { font-size: 13px; line-height: 1.75; margin: 12px 16px; }
+  .pp-name { font-size: 15px; font-weight: 700; margin-bottom: 3px; }
+  .pp-badge {
+    display: inline-block; color: #fff; border-radius: 6px;
+    padding: 1.5px 9px; font-size: 11.5px; font-weight: 600; margin-bottom: 7px;
+  }
+  .pp-row { display: flex; justify-content: space-between; gap: 18px; }
+  .pp-row span:first-child { color: var(--ink-soft); }
+
+  footer {
+    padding: 7px 20px; font-size: 11px; color: var(--ink-soft);
+    border-top: 1px solid var(--line);
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>대구시 영유아 돌봄지도</h1>
+  <p>동네마다 다른 온도와 정책 우선지역 · 행정동 단위 돌봄 수요–공급 격차 × 주거비용 교차분석</p>
+</header>
+
+<div id="tiles"></div>
+<div id="controls"></div>
+<div id="map"></div>
+
+<footer>
+  출처: 공공데이터포털·행정안전부 주민등록인구·국토교통부 실거래가 | Children-Care-Map 팀 (배근우·이정우·박병찬·진효창)
+</footer>
+
+<script>
+/* =====================================================================
+   대구시 영유아 돌봄지도 — 단일 파일 지도 화면 (담당: 이정우)
+
+   구조는 세 단계다.
+     1) 데이터 읽기  : GeoJSON(동 경계) + CSV(지수·마스터) 를 fetch로 읽는다
+     2) 병합        : 10자리 행정기관코드로 CSV 값을 각 폴리곤에 붙인다
+     3) 그리기      : 선택된 레이어에 따라 색을 칠하고 범례를 바꾼다
+
+   실행법 (파일을 더블클릭하면 fetch가 막힌다. 반드시 서버로 열 것):
+     cd web
+     python -m http.server 8000
+     → 브라우저에서 http://localhost:8000
+   ===================================================================== */
+
+/* ── 0. 설정: 색과 레이어 정의 ──────────────────────────────────────── */
+
+// 사분면 4색 — 색약 시뮬레이션 검증을 통과한 조합. 바꾸려면 재검증할 것.
+const QUAD_COLORS = {
+  "최우선":   "#c9366b",
+  "잠재위험": "#e3a117",
+  "대응완료": "#3d6fd6",
+  "여유":     "#2f9e63",
+};
+const QUAD_DESC = {
+  "최우선":   "수요 높음 · 공급 낮음 → 정책 1순위",
+  "잠재위험": "수요 낮음 · 공급 낮음 → 인구 유입 시 위험",
+  "대응완료": "수요 높음 · 공급 높음",
+  "여유":     "수요 낮음 · 공급 높음",
+};
+
+// 연속값 레이어는 '한 가지 색을 연하게→진하게' 5단계로 칠한다 (무지개 금지)
+const RAMPS = {
+  red:    ["#fbe4ea", "#f2b3c5", "#e07a9c", "#c9366b", "#8e1f49"],
+  blue:   ["#e3ecfb", "#b7cdf3", "#7fa4e6", "#3d6fd6", "#26478f"],
+  green:  ["#e2f3ea", "#b3ddc5", "#77bd97", "#2f9e63", "#1d6a41"],
+};
+
+// 레이어 목록 — 열 이름은 index_by_dong.csv / master.csv 의 실제 열과 같아야 한다
+const LAYERS = [
+  { key: "사분면",   type: "quad", col: "사분면" },
+  { key: "수요지수", type: "seq",  col: "수요지수", ramp: "red",
+    fmt: v => v.toFixed(3), unit: "" },
+  { key: "공급지수", type: "seq",  col: "공급지수", ramp: "blue",
+    fmt: v => v.toFixed(3), unit: "" },
+  { key: "평당가",   type: "seq",  col: "평당가_중위", ramp: "green",
+    fmt: v => Math.round(v).toLocaleString(), unit: "만원/평" },
+];
+
+/* ── 1. CSV 읽기: 아주 단순한 파서 ─────────────────────────────────── */
+// 우리 CSV엔 따옴표·쉼표가 든 값이 없으므로 split으로 충분하다.
+async function loadCSV(url) {
+  const text = await (await fetch(url)).text();
+  const lines = text.replace(/^﻿/, "").trim().split(/\r?\n/); // BOM 제거
+  const head = lines[0].split(",");
+  return lines.slice(1).map(line => {
+    const cells = line.split(",");
+    const row = {};
+    head.forEach((h, i) => row[h] = cells[i]);
+    return row;
+  });
+}
+
+/* ── 2. 데이터 병합 후 지도 시작 ───────────────────────────────────── */
+const state = { layer: LAYERS[0], geo: null, byCode: {}, breaks: {} };
+
+async function init() {
+  const [geo, index, master] = await Promise.all([
+    fetch("data/daegu_dong.geojson").then(r => r.json()),
+    loadCSV("data/index_by_dong.csv"),
+    loadCSV("data/master.csv"),
+  ]);
+
+  // 행정기관코드 → 값들 사전. master를 먼저 깔고 index로 덮는다.
+  master.forEach(r => state.byCode[r["행정기관코드"]] = { ...r });
+  index.forEach(r => Object.assign(
+    state.byCode[r["행정기관코드"]] ??= {}, r));
+
+  state.geo = geo;
+
+  // 연속값 레이어마다 5분위 경계값(quantile) 미리 계산
+  LAYERS.filter(l => l.type === "seq").forEach(l => {
+    const vals = Object.values(state.byCode)
+      .map(d => parseFloat(d[l.col])).filter(v => !isNaN(v)).sort((a, b) => a - b);
+    state.breaks[l.col] = [0.2, 0.4, 0.6, 0.8].map(
+      q => vals[Math.floor(q * (vals.length - 1))]);
+  });
+
+  buildTiles(); buildControls(); buildMap();
+}
+
+/* ── 3. 요약 타일 ──────────────────────────────────────────────────── */
+function buildTiles() {
+  const rows = Object.values(state.byCode);
+  const urgent = rows.filter(d => d["사분면"] === "최우선").length;
+  const med = col => {
+    const v = rows.map(d => parseFloat(d[col])).filter(x => !isNaN(x)).sort((a, b) => a - b);
+    return v.length ? v[Math.floor(v.length / 2)] : NaN;
+  };
+  const tiles = [
+    { num: rows.length, cap: "대구 행정동 수" },
+    { num: urgent, cap: "최우선 지역 (수요↑ 공급↓)", cls: "urgent" },
+    { num: (med("커버율") * 100).toFixed(0) + "%", cap: "커버율 중위값 (정원/영유아)" },
+    { num: Math.round(med("평당가_중위")).toLocaleString() + "만원", cap: "평당가 중위값" },
+  ];
+  document.getElementById("tiles").innerHTML = tiles.map(t =>
+    `<div class="tile ${t.cls || ""}"><div class="num">${t.num}</div><div class="cap">${t.cap}</div></div>`
+  ).join("");
+}
+
+/* ── 4. 레이어 전환 버튼 ───────────────────────────────────────────── */
+function buildControls() {
+  const box = document.getElementById("controls");
+  box.innerHTML = LAYERS.map(l =>
+    `<button data-key="${l.key}" class="${l === state.layer ? "on" : ""}">${l.key}</button>`
+  ).join("");
+  box.querySelectorAll("button").forEach(btn => btn.onclick = () => {
+    state.layer = LAYERS.find(l => l.key === btn.dataset.key);
+    box.querySelectorAll("button").forEach(b => b.classList.toggle("on", b === btn));
+    repaint();
+  });
+}
+
+/* ── 5. 지도 그리기 ────────────────────────────────────────────────── */
+let map, geoLayer, legendCtl;
+
+function fillColor(props) {
+  const d = state.byCode[props["행정기관코드"]];
+  if (!d) return "#eceae6";                       // 데이터 없는 동은 회색
+  const L = state.layer;
+  if (L.type === "quad") return QUAD_COLORS[d[L.col]] || "#eceae6";
+  const v = parseFloat(d[L.col]);
+  if (isNaN(v)) return "#eceae6";                 // 결측(예: 거래 5건 미만 동)
+  const b = state.breaks[L.col];
+  const ramp = RAMPS[L.ramp];
+  let i = 0; while (i < b.length && v > b[i]) i++;
+  return ramp[i];
+}
+
+function popupHTML(props) {
+  const d = state.byCode[props["행정기관코드"]] || {};
+  const quad = d["사분면"] || "-";
+  const rows = [
+    ["영유아 인구", d["영유아인구"] && Number(d["영유아인구"]).toLocaleString() + "명"],
+    ["어린이집 정원", d["어린이집정원"] && Number(d["어린이집정원"]).toLocaleString() + "명"],
+    ["커버율 (정원/영유아)", d["커버율"] && (parseFloat(d["커버율"]) * 100).toFixed(0) + "%"],
+    ["충원율 (현원/정원)", d["충원율"] && (parseFloat(d["충원율"]) * 100).toFixed(0) + "%"],
+    ["평당가 중위", d["평당가_중위"] && Math.round(d["평당가_중위"]).toLocaleString() + "만원"],
+    ["수요지수", d["수요지수"] && parseFloat(d["수요지수"]).toFixed(3)],
+    ["공급지수", d["공급지수"] && parseFloat(d["공급지수"]).toFixed(3)],
+  ].filter(([, v]) => v);
+  return `
+    <div class="pp-name">${props["행정동"]}</div>
+    <span class="pp-badge" style="background:${QUAD_COLORS[quad] || "#9aa"}">${quad}</span>
+    <div style="font-size:11.5px;color:#6b7280;margin-bottom:6px">${QUAD_DESC[quad] || ""}</div>
+    ${rows.map(([k, v]) => `<div class="pp-row"><span>${k}</span><span><b>${v}</b></span></div>`).join("")}
+  `;
+}
+
+function styleFeature(f) {
+  return {
+    fillColor: fillColor(f.properties),
+    fillOpacity: 0.78,
+    color: "#ffffff", weight: 1.2,   // 동 사이 흰 경계선 — 칸이 서로 붙지 않게
+  };
+}
+
+function buildMap() {
+  map = L.map("map", { zoomSnap: 0.25 });
+
+  // 바탕지도는 채도가 낮은 회색 계열을 쓴다 — 데이터 색이 주인공이 되도록
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
+    attribution: "&copy; OpenStreetMap &copy; CARTO", maxZoom: 18,
+  }).addTo(map);
+
+  geoLayer = L.geoJSON(state.geo, {
+    style: styleFeature,
+    onEachFeature: (f, layer) => {
+      // 마우스 올리면: 굵은 테두리 + 이름 말풍선
+      layer.on("mouseover", e => {
+        e.target.setStyle({ weight: 2.6, color: "#1f2430" });
+        e.target.bringToFront();
+      });
+      layer.on("mouseout", e => geoLayer.resetStyle(e.target));
+      layer.bindTooltip(() => {
+        const d = state.byCode[f.properties["행정기관코드"]] || {};
+        const L2 = state.layer;
+        const v = L2.type === "quad" ? (d[L2.col] || "-")
+          : isNaN(parseFloat(d[L2.col])) ? "자료 없음"
+          : L2.fmt(parseFloat(d[L2.col])) + (L2.unit ? " " + L2.unit : "");
+        return `<b>${f.properties["행정동"]}</b><br>${L2.key}: ${v}`;
+      }, { sticky: true, direction: "top" });
+      // 클릭하면: 상세 팝업
+      layer.bindPopup(() => popupHTML(f.properties), { maxWidth: 280 });
+    },
+  }).addTo(map);
+
+  map.fitBounds(geoLayer.getBounds(), { padding: [10, 10] });
+
+  legendCtl = L.control({ position: "bottomright" });
+  legendCtl.onAdd = () => {
+    const div = L.DomUtil.create("div", "legend");
+    div.id = "legend";
+    return div;
+  };
+  legendCtl.addTo(map);
+  repaint();
+}
+
+function repaint() {
+  geoLayer.setStyle(styleFeature);
+  const el = document.getElementById("legend");
+  const L2 = state.layer;
+  if (L2.type === "quad") {
+    el.innerHTML = `<div class="t">사분면 유형 (중앙값 기준)</div>` +
+      Object.entries(QUAD_COLORS).map(([k, c]) =>
+        `<div><i style="background:${c}"></i>${k} <span style="color:#8a8f99">· ${QUAD_DESC[k]}</span></div>`
+      ).join("");
+  } else {
+    const b = state.breaks[L2.col];
+    const ramp = RAMPS[L2.ramp];
+    const lab = i =>
+      i === 0 ? `~ ${L2.fmt(b[0])}` :
+      i === ramp.length - 1 ? `${L2.fmt(b[b.length - 1])} ~` :
+      `${L2.fmt(b[i - 1])} – ${L2.fmt(b[i])}`;
+    el.innerHTML = `<div class="t">${L2.key}${L2.unit ? ` (${L2.unit})` : ""} · 5분위</div>` +
+      ramp.map((c, i) => `<div><i style="background:${c}"></i>${lab(i)}</div>`).join("") +
+      `<div><i style="background:#eceae6"></i>자료 없음</div>`;
+  }
+}
+
+init().catch(err => {
+  document.getElementById("map").innerHTML =
+    `<div style="padding:30px;font-size:14px;line-height:1.8">
+       데이터를 읽지 못했다: <b>${err.message}</b><br>
+       ① <code>python -m http.server 8000</code> 으로 열었는지 (더블클릭 금지)<br>
+       ② <code>web/data/</code> 안에 daegu_dong.geojson · master.csv · index_by_dong.csv 가 있는지 확인.
+     </div>`;
+  console.error(err);
+});
+</script>
+</body>
+</html>
